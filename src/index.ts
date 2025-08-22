@@ -5,11 +5,11 @@ import { z } from "zod";
 import { createObjectCsvWriter } from "csv-writer";
 
 const SEARX_URL = "https://search.rhscz.eu/";
-const EMAIL = "tmp@teste.com";
+const EMAIL = "tmp@";
 const TEMAS = ["newsletter", "Linux", "FPGA", "Impressora 3D"];
 
 const TARGET_PER_TOPIC = 3; // alvo por tema
-const MAX_QUERIES_PER_TOPIC = 5; // quantas buscas “newsletter {tema}” tentaremos
+const MAX_QUERIES_PER_TOPIC = 5; // quantas buscas "newsletter {tema}" tentaremos
 const MAX_RESULTS_PER_QUERY = 5; // quantos links por página de resultados vamos extrair
 
 const OUTPUT_CSV = "inscricoes_newsletters.csv";
@@ -22,29 +22,19 @@ const AdGuardPath = path.resolve("./extensao/chrome-mv3");
 const busterPath = path.resolve(
   "./extensao/buster_captcha_solver_for_humans-3.1.0-chrome"
 );
+const vimiumPath = path.resolve("./extensao/vimium-2.3");
 
 // Prompts
 const EXTRACTION_PROMPT = (topic: string) => `
-Você está vendo a página de resultados do SearXNG.
-Liste no máximo ${MAX_RESULTS_PER_QUERY} links que sejam páginas CLARAS de assinatura de newsletter
-para o tema "${topic}" (ex.: páginas com campo de e-mail e botão "Subscribe"/"Sign up").
-Retorne URLs completos (com http/https). Evite artigos, PDFs.
-Não pense muito para responder sejá direto.`;
+You are viewing the SearXNG results page.
+List up to ${MAX_RESULTS_PER_QUERY} links that are CLEAR newsletter subscription pages
+for the topic "${topic}" (e.g., pages with an email field and a "Subscribe"/"Sign up" button).
+Return full URLs (with http/https). Avoid articles, PDFs.
+Don't overthink it, be direct.`;
 
 // Schemas Zod
 const LoopValuesSchema = z.object({
-  loop_values_TSoqt: z.array(z.string().url()).max(MAX_RESULTS_PER_QUERY)
-});
-
-const SubscriptionResultSchema = z.object({
-  url: z.string().url().optional().default(""),
-  subscription_attempted: z.boolean().default(true),
-  subscription_successful: z.boolean().default(false),
-  blocked: z.boolean().default(false),
-  error: z.boolean().default(false),
-  confirmation_message: z.string().optional().default(""),
-  error_message: z.string().optional().default(""),
-  formQuality: z.number().default(0),
+  loop_values_TSoqt: z.array(z.string().url()).max(MAX_RESULTS_PER_QUERY),
 });
 
 const FormDetectionResultSchema = z.object({
@@ -114,14 +104,14 @@ async function generateSearchQueries(
 ) {
   try {
     const queries = await agent.query(
-      `Gere ${count} queries de busca diferentes para encontrar newsletters sobre "${topic}". ` +
-        `Cada query deve ser específica e incluir a palavra "newsletter". ` +
-        `Retorne como um array de strings.`,
+      `Generate ${count} different search queries to find newsletters about "${topic}". ` +
+        `Each query should be specific and include the word "newsletter". ` +
+        `Return as an array of strings.`,
       z.array(z.string())
     );
     return queries.slice(0, count);
   } catch (e) {
-    console.warn(`Falha ao gerar queries para "${topic}", usando padrão`);
+    console.warn(`Failed to generate queries for "${topic}", using default`);
     return Array.from(
       { length: count },
       (_, i) => `newsletter ${topic} ${i + 1}`
@@ -133,14 +123,14 @@ async function generateSearchQueries(
 async function isPageRelevant(agent: any, topic: string) {
   try {
     const isRelevant = await agent.query(
-      `O título da página atual "${topic}" é relevante para o tema "${topic}"? ` +
-        `Considere páginas que contenham palavras-chave relacionadas ao tema. ` +
-        `Responda apenas com true ou false.`,
+      `Is the current page title "${topic}" relevant to the topic "${topic}"? ` +
+        `Consider pages that contain keywords related to the topic. ` +
+        `Answer only with true or false.`,
       z.boolean()
     );
     return isRelevant;
   } catch (e) {
-    console.warn(`Falha ao verificar relevância da página para "${topic}"`);
+    console.warn(`Failed to check page relevance for "${topic}"`);
     return false;
   }
 }
@@ -170,7 +160,7 @@ async function findNewsletterForm(agent: any, url: string, topic: string) {
   try {
     await agent.nav(url);
 
-    // Verificar se a página é relevante para o tema antes de continuar
+    // Check if the page is relevant to the topic before continuing
     const isRelevant = await isPageRelevant(agent, topic);
     if (!isRelevant) {
       return {
@@ -178,71 +168,90 @@ async function findNewsletterForm(agent: any, url: string, topic: string) {
         hasForm: false,
         formFound: false,
         error: true,
-        errorMessage: "Página não é relevante para o tema",
+        errorMessage: "Page is not relevant to the topic",
       };
     }
 
-    // Obter dimensões da tela
-    const viewport = { width: 1280, height: 720 };
-    const overlap = Math.floor(viewport.height * 0.1); // 10% de sobreposição
-    const scrollStep = viewport.height - overlap; // Altura do scroll com sobreposição
-
-    // Verificar se a página contém um formulário de newsletter
+    // Check if the page contains a newsletter form
     let hasForm = await agent.extract(
-      "Existe um formulário de newsletter nesta página? Responda apenas com true ou false.",
+      "Is there a newsletter form on this page? Answer only with true or false.",
       z.boolean()
     );
 
-    // Se não encontrou o formulário, fazer scroll pela página
-    let scrollPosition = 0;
-    let maxScrollAttempts = 5; // Limite de tentativas de scroll
+    // If the form wasn't found, scroll through the page
     let scrollAttempts = 0;
+    const maxScrollAttempts = 5; // Limit scroll attempts
 
     while (!hasForm && scrollAttempts < maxScrollAttempts) {
-      // Rolar a página
-      try {
-        await agent.act("Pressione Page Down para rolar a página.");
-      } catch (scrollError) {
-        console.log(`Falha ao rolar a página: ${scrollError.message}`);
+      // Get current visible content at the bottom for comparison
+      const currentBottomContent = await agent
+        .extract(
+          "What is the visible text at the very bottom of the current viewport? Be concise.",
+          z.string()
+        )
+        .catch(() => "unknown");
 
-        try {
-          await agent.act("Role {scrollStep} pixels para baixo.", {
-            data: { scrollStep: scrollStep },
-          });
-        } catch (scrollError) {
-          console.log(`Falha ao rolar a página: ${scrollError.message}`);
-          await agent.act("Role a página para baixo usando a barra de rolagem."); 
+      // Flag to track if scrolling was successful
+      let scrollSuccess = false;
+
+      // Use Vimium to scroll down
+      try {
+        await agent.act("Press 'j' to scroll down the page");
+
+        // Check if scroll actually happened
+        const newBottomContent = await agent
+          .extract(
+            "What is the visible text at the very bottom of the current viewport? Be concise.",
+            z.string()
+          )
+          .catch(() => "unknown");
+
+        if (newBottomContent !== currentBottomContent) {
+          scrollSuccess = true;
+          console.log(`✓ Scrolled successfully with Vimium (j key)`);
         }
+      } catch (e) {
+        console.log(`✗ Failed Vimium scroll: ${e.message}`);
       }
 
-      scrollPosition += scrollStep;
+      // If no method succeeded, we can't scroll further
+      if (!scrollSuccess) {
+        console.log("All scroll methods failed, cannot continue scrolling");
+        break;
+      }
+
       scrollAttempts++;
 
-      // Verificar novamente se há formulário
-      hasForm = await agent.extract(
-        "Existe um formulário de newsletter nesta página? Responda apenas com true ou false.",
-        z.boolean()
-      );
+      // Check again if there's a form
+      hasForm = await agent
+        .extract(
+          "Is there a newsletter form on this page? Answer only with true or false.",
+          z.boolean()
+        )
+        .catch(() => false);
 
-      // Se chegou ao final da página e não encontrou, sair do loop
-      const pageEndReached = await agent.extract(
-        "Você chegou ao final da página? Responda apenas com true ou false.",
-        z.boolean()
-      );
+      // Check if we've reached the end of the page
+      const pageEndReached = await agent
+        .extract(
+          "Have you reached the end of the page? Answer only with true or false.",
+          z.boolean()
+        )
+        .catch(() => false);
 
       if (pageEndReached) {
+        console.log("✓ Reached end of page");
         break;
       }
     }
 
-    // Se ainda não encontrou o formulário, retornar falso
+    // If still no form found, return appropriate result
     if (!hasForm) {
       return {
         url,
         hasForm: false,
         formFound: false,
         error: true,
-        errorMessage: "Formulário não encontrado após scroll",
+        errorMessage: "Form not found after scrolling",
       };
     }
 
@@ -269,42 +278,163 @@ async function fillNewsletterForm(agent: any, url: string, email: string) {
   try {
     await agent.nav(url);
 
-    // Tentar preencher o formulário de newsletter
-    try {
-      await agent.act("Enter {email} in the newsletter field.", {
-        data: { email: EMAIL },
-      });
-    } catch (actError: any) {
-      // Se falhar ao preencher o formulário, tentar uma abordagem alternativa
-      console.log(
-        `Falha ao preencher formulário em ${url}: ${actError.message}`
-      );
+    // Verifica se o formulário está presente
+    const hasForm = await agent.extract(
+      "Is the newsletter subscription form visible on this page? Answer only with true or false.",
+      z.boolean()
+    ).catch(() => false);
+
+    if (!hasForm) {
+      return {
+        url,
+        subscription_attempted: false,
+        subscription_successful: false,
+        blocked: false,
+        error: true,
+        confirmation_message: "",
+        error_message: "Form not found after navigation",
+      };
     }
 
+    // Estratégia 1: Usar Vimium para focar no campo de email
+    try {
+      // Pressionar 'f' para ativar os hints
+      await agent.act("Press 'f' to activate hints for clickable elements");
+      
+      // Encontrar e clicar no hint do campo de email
+      await agent.act("Type the hint letters for the email input field");
+      
+      // Verifica se o campo foi focado
+      const fieldFocused = await agent.extract(
+        "Is an email input field currently focused? Answer only with true or false.",
+        z.boolean()
+      ).catch(() => false);
+      
+      if (fieldFocused) {
+        console.log(`✓ Email field focused using Vimium hints`);
+                
+        // Digitar o email
+        await agent.act("Type {email}", { data: { email: EMAIL } });
+        
+        // Submeter o formulário
+        await agent.act("Press Enter to submit the form");
+        
+        return {
+          url,
+          subscription_attempted: true,
+          subscription_successful: true,
+          blocked: false,
+          error: false,
+          confirmation_message: "Email entered using Vimium",
+          error_message: ""
+        };
+      }
+    } catch (vimiumError) {
+      console.log(`Vimium focus failed: ${vimiumError}`);
+    }
+
+    // Estratégia 2: Tentar métodos alternativos se Vimium falhar
+    // (mantido como fallback)
+    const focusStrategies = [
+      "Click on the email input field for newsletter subscription",
+      "Find and click the field labeled 'email', 'e-mail', or 'subscribe' for newsletter",
+      "Click on the field with placeholder text like 'your email' or 'enter email'"
+    ];
+
+    let fieldFocused = false;
+    for (let i = 0; i < focusStrategies.length && !fieldFocused; i++) {
+      try {
+        // Primeiro clique no campo de email
+        await agent.act(focusStrategies[i]);
+        
+        // Verifica se o campo foi focado
+        fieldFocused = await agent.extract(
+          "Is an email input field currently focused? Answer only with true or false.",
+          z.boolean()
+        ).catch(() => false);
+        
+        if (fieldFocused) {
+          console.log(`✓ Email field focused using strategy ${i + 1}`);
+          break;
+        }
+      } catch (error) {
+        console.log(`Focus strategy ${i + 1} failed: ${error.message}`);
+      }
+    }
+
+    // Se não conseguiu focar no campo de email
+    if (!fieldFocused) {
+      try {
+        // Última tentativa: navegar até o campo usando Tab
+        await agent.act("Press Tab key repeatedly until you reach the email field");
+        
+        fieldFocused = await agent.extract(
+          "Is an email input field currently focused? Answer only with true or false.",
+          z.boolean()
+        ).catch(() => false);
+      } catch (tabError) {
+        console.log(`Tab navigation failed: ${tabError.message}`);
+      }
+    }
+
+    if (!fieldFocused) {
+      return {
+        url,
+        subscription_attempted: false,
+        subscription_successful: false,
+        blocked: false,
+        error: true,
+        confirmation_message: "",
+        error_message: "Could not focus email field after multiple attempts",
+      };
+    }
+
+    // Agora que o campo está focado, digite o email
+    try {     
+      // Digitar o email
+      await agent.act("Type {email}", { data: { email: EMAIL } });
+      
+      // Submeter o formulário
+      await agent.act("Click the subscribe button or press Enter to submit the form");
+    } catch (inputError: any) {
+      return {
+        url,
+        subscription_attempted: true,
+        subscription_successful: false,
+        blocked: false,
+        error: true,
+        confirmation_message: "",
+        error_message: `Failed to enter email or submit form: ${inputError.message}`,
+      };
+    }
+
+    // Verifica o resultado
     const result = await agent.extract(
-`Analise a tela atual após tentar assinar a newsletter.
-
-Responda EXATAMENTE neste formato JSON:
-{
-  "subscription_successful": true/false,
-  "blocked": true/false,
-  "error": true/false,
-  "confirmation_message": "mensagem de confirmação ou vazio",
-  "error_message": "mensagem de erro ou vazio",
-  "url": "URL atual"
-}
-
-Critérios:
-- "subscription_successful": true se aparecer confirmação clara (ex.: "Thanks", "You're subscribed", check verde, mensagem de sucesso)
-- "blocked": true se houver bloqueio (ex.: captcha, paywall, bloqueio por região)
-- "error": true se houver erro claro (ex.: "invalid email", "try again later")
-- Se não houver indicação clara, defina todos como false e strings vazias`,
-      SubscriptionResultSchema
+      `Analyze the current screen after subscription attempt.
+      
+      Respond EXACTLY in this JSON format:
+      {
+        "subscription_successful": true/false,
+        "blocked": true/false,
+        "error": true/false,
+        "confirmation_message": "message or empty",
+        "error_message": "message or empty",
+        "url": "current URL"
+      }`,
+      z.object({
+        subscription_successful: z.boolean().default(false),
+        blocked: z.boolean().default(false),
+        error: z.boolean().default(false),
+        confirmation_message: z.string().optional().default(""),
+        error_message: z.string().optional().default(""),
+        url: z.string().url().optional().default(url)
+      })
     );
 
     return {
       ...result,
       subscription_attempted: true,
+      url: url
     };
   } catch (e: any) {
     return {
@@ -338,7 +468,7 @@ async function subscribeOnPage(
         blocked: false,
         error: true,
         confirmation_message: "",
-        error_message: formResult.errorMessage || "Formulário não encontrado",
+        error_message: formResult.errorMessage || "Form not found",
       };
     }
 
@@ -350,7 +480,7 @@ async function subscribeOnPage(
         blocked: false,
         error: true,
         confirmation_message: "",
-        error_message: "Nenhum formulário de newsletter identificado",
+        error_message: "No newsletter form identified",
       };
     }
 
@@ -431,18 +561,18 @@ async function main() {
     llm: {
       provider: "openai-generic",
       options: {
-        baseUrl: "https://999783510213.ngrok-free.app/v1", //"http://localhost:1234/v1",
+        baseUrl: "https://094558dfec31.ngrok-free.app/v1", //"http://localhost:1234/v1",
         model: "ui-tars-1.5-7b-idm-full-sft",
       },
     },
     browser: {
       launchOptions: {
         args: [
-          `--load-extension=${consentOMaticPath},${AdGuardPath},${busterPath}`,
-          `--disable-extensions-except=${consentOMaticPath},${AdGuardPath},${busterPath}`,
+          `--load-extension=${consentOMaticPath},${AdGuardPath},${busterPath},${vimiumPath}`,
+          `--disable-extensions-except=${consentOMaticPath},${AdGuardPath},${busterPath},${vimiumPath}`,
           "--disable-features=Translate",
           "--block-new-web-contents",
-          "--disable-popup-blocking"
+          "--disable-popup-blocking",
         ],
       },
       contextOptions: {
